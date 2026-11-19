@@ -95,6 +95,11 @@
           </div>
           <div class="nav-group">
             <span class="nav-group-label">Growth</span>
+            <button class="admin-tab" data-tab="leads">
+              <svg class="nav-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8.5V19l-4 2v-7.5L3 5Z"/></svg>
+              <span>Leads</span>
+              <b class="nav-count" id="leads-nav-count" hidden title="Need attention"></b>
+            </button>
             <button class="admin-tab" data-tab="landing">
               <svg class="nav-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4"/></svg>
               <span>Landing pages</span>
@@ -273,6 +278,55 @@
         <div id="bookings-list" class="bookings-admin"></div>
       </section>
 
+      <!-- LEADS PIPELINE TAB -->
+      <section class="admin-panel" data-panel="leads">
+        <div class="panel-head">
+          <h2>Leads</h2>
+          <div class="leads-head-actions">
+            <button class="icon-btn" id="leads-refresh" title="Refresh" aria-label="Refresh leads"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3.9M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3.9M20 20v-4h-4"/></svg></button>
+            <button class="btn btn-ghost btn-small" id="leads-import" title="CSV with a header row — name, handle, email, source, interest, stage, next_follow_up_at (YYYY-MM-DD)…"><span>Import CSV</span></button>
+            <input type="file" id="leads-import-file" accept=".csv,text/csv" hidden />
+            <button class="btn" id="leads-add"><span>+ Add lead</span></button>
+          </div>
+        </div>
+
+        <section class="attn" id="leads-attention" aria-labelledby="leads-attn-h">
+          <header class="attn-head">
+            <h3 id="leads-attn-h">Needs attention</h3>
+            <span class="attn-count" id="leads-attention-count"></span>
+            <span class="attn-hint">Your move, or follow-up due today or earlier · NZ time</span>
+          </header>
+          <div class="attn-list" id="leads-attention-list"></div>
+        </section>
+
+        <div class="leads-bar">
+          <div class="leads-search">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.4-3.4"/></svg>
+            <input id="leads-q" type="search" placeholder="Search name, handle, notes…" aria-label="Search leads" />
+          </div>
+          <select id="leads-f-source" aria-label="Filter by source"></select>
+          <select id="leads-f-venture" aria-label="Filter by venture"></select>
+          <select id="leads-f-stage" aria-label="Filter by stage"></select>
+          <select id="leads-f-waiting" aria-label="Filter by waiting on"></select>
+          <button class="leads-clear" id="leads-clear-filters" hidden>Clear</button>
+          <span class="leads-count" id="leads-filter-count"></span>
+          <div class="seg leads-view" role="group" aria-label="View">
+            <button class="seg-btn" data-leads-view="board" aria-pressed="true">Board</button>
+            <button class="seg-btn" data-leads-view="table" aria-pressed="false">Table</button>
+          </div>
+        </div>
+
+        <div class="empty-state" id="leads-empty" hidden>
+          <div class="empty-state-ic">🎯</div>
+          <div class="empty-state-t">No leads yet</div>
+          <div class="empty-state-d">Add one by hand, import a CSV, or wait for lead-magnet signups to land here automatically.</div>
+          <button class="btn" id="leads-empty-add"><span>Add the first one</span></button>
+        </div>
+        <div class="lead-board" id="leads-board"></div>
+        <div class="lead-table-wrap" id="leads-table-wrap" hidden><table class="lead-table" id="leads-table"></table></div>
+        <datalist id="leads-source-list"></datalist>
+      </section>
+
       <!-- LANDING PAGES TAB -->
       <section class="admin-panel" data-panel="landing">
         <div class="panel-head"><h2>Landing pages</h2></div>
@@ -338,6 +392,21 @@
 
       </main>
     </div>
+  </div>
+
+  <!-- lead detail drawer -->
+  <div class="lead-drawer" id="lead-drawer" hidden>
+    <aside class="ld-panel" role="dialog" aria-modal="true" aria-labelledby="ld-title">
+      <header class="ld-head">
+        <div class="ld-head-main">
+          <h2 id="ld-title">Lead</h2>
+          <div class="ld-sub" id="ld-sub"></div>
+        </div>
+        <button class="icon-btn" data-ld-close aria-label="Close">×</button>
+      </header>
+      <div class="ld-body" id="ld-body"></div>
+      <footer class="ld-foot" id="ld-foot"></footer>
+    </aside>
   </div>
 
   <!-- toast notifications -->

@@ -1,5 +1,6 @@
 import { supabase, SUPABASE_URL } from "../src/supabase.js";
 import { optimizeVideo, isVideoFile } from "./video-optimize.js";
+import { initLeads, openNewLead, needsAttention } from "./leads.js";
 
 const ADMIN_EMAIL = "armic@gambito.co.nz";
 const IMAGE_BUCKET = "case-studies"; // shared image bucket for all uploads
@@ -277,6 +278,7 @@ function showApp() {
   initBookings();
   initIdeas();
   initLandingPages();
+  initLeads({ toast });
 }
 
 el("#login-form").addEventListener("submit", async (e) => {
@@ -441,18 +443,23 @@ async function renderLandingStats(box, stats) {
 
 async function loadHomeStats() {
   const nowISO = new Date().toISOString();
-  const [ins, ideas, cs, bk, slots] = await Promise.all([
+  const [ins, ideas, cs, bk, slots, lds] = await Promise.all([
     supabase.from("insights").select("id,published"),
     supabase.from("content_ideas").select("id,status"),
     supabase.from("case_studies").select("id"),
     supabase.from("bookings").select("id").gte("start_time", nowISO),
     supabase.from("booking_slots").select("id").eq("status", "available").gt("start_time", nowISO),
+    supabase.from("leads").select("id,stage,waiting_on,next_follow_up_at"),
   ]);
   const insData = ins.data || [], ideaData = ideas.data || [];
   const live = insData.filter((x) => x.published).length;
   const drafts = insData.length - live;
   const drafted = ideaData.filter((x) => x.status === "drafted").length;
+  const leadData = lds.data || [];
+  const attn = leadData.filter((l) => needsAttention(l)).length;
+  const open = leadData.filter((l) => !["won", "lost"].includes(l.stage)).length;
   const tiles = [
+    { go: "leads", big: attn, label: "Leads need you", sub: `${open} open lead${open === 1 ? "" : "s"} in the pipeline` },
     { go: "insights", big: insData.length, label: "Insights", sub: `${live} live · ${drafts} draft${drafts === 1 ? "" : "s"}` },
     { go: "ideas", big: ideaData.length, label: "Post ideas", sub: drafted ? `${drafted} drafted in Buffer` : "capture your next one" },
     { go: "work", big: cs.data?.length ?? 0, label: "Case studies", sub: "in the portfolio" },
@@ -1666,6 +1673,7 @@ function cmdkItems() {
   }));
   const after = (name, sel, focus) => () => { activateTab(name); setTimeout(() => (focus ? el(sel)?.focus() : el(sel)?.click()), 70); };
   const actions = [
+    { group: "Quick action", emoji: "🎯", label: "Add a lead", run: () => { activateTab("leads"); setTimeout(openNewLead, 70); } },
     { group: "Quick action", emoji: "✍️", label: "New article", run: after("insights", "#add-insight") },
     { group: "Quick action", emoji: "✨", label: "Suggest post ideas", run: after("ideas", "#suggest-ideas") },
     { group: "Quick action", emoji: "💡", label: "Capture an idea", run: after("ideas", "#idea-brief", true) },
