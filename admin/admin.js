@@ -449,7 +449,7 @@ async function loadHomeStats() {
     supabase.from("case_studies").select("id"),
     supabase.from("bookings").select("id").gte("start_time", nowISO),
     supabase.from("booking_slots").select("id").eq("status", "available").gt("start_time", nowISO),
-    supabase.from("leads").select("id,stage,waiting_on,next_follow_up_at"),
+    supabase.from("leads").select("id,stage,waiting_on,next_follow_up_at,nudges"),
   ]);
   const insData = ins.data || [], ideaData = ideas.data || [];
   const live = insData.filter((x) => x.published).length;

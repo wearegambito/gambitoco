@@ -11,11 +11,35 @@ export const STAGES = [
   ["new", "New"],
   ["replied", "Replied"],
   ["qualified", "Qualified"],
+  ["requirements_gathered", "Requirements gathered"],
   ["proposal_sent", "Proposal sent"],
   ["won", "Won"],
   ["lost", "Lost"],
 ];
 const STAGE_LABEL = Object.fromEntries(STAGES);
+
+/* ---------- follow-up cadence ----------
+   While a lead is waiting on them, each stage has a list of gaps (days): the
+   wait after your reply before nudge 1, after nudge 1 before nudge 2, and so
+   on. Once every nudge is used, they get QUIET_AFTER more days, then the lead
+   is "gone quiet" and asks to be marked lost. Any reply from them resets it. */
+export const CADENCE = {
+  new: [3, 7],
+  replied: [3, 7, 14],
+  qualified: [3, 7, 14],
+  proposal_sent: [3, 7, 14],
+};
+const QUIET_AFTER = 7;
+const PROPOSAL_DUE = 3; // days to write the proposal once requirements are in
+export const LOST_REASONS = [
+  ["no_response", "No response"],
+  ["price", "Price"],
+  ["went_elsewhere", "Went with someone else"],
+  ["not_a_fit", "Not a fit"],
+  ["timing", "Bad timing"],
+  ["other", "Other"],
+];
+const LOST_LABEL = Object.fromEntries(LOST_REASONS);
 const WAITING = [["me", "Me"], ["them", "Them"], ["none", "No one"]];
 const WAITING_LABEL = { me: "Your move", them: "Waiting on them", none: "No one" };
 const VENTURES = ["gambito", "logoo", "meremotely", "usersarabia"];
@@ -23,9 +47,9 @@ const SOURCE_SUGGEST = ["instagram", "newsletter", "website", "referral", "lead_
 const CLOSED = new Set(["won", "lost"]);
 
 // columns the CSV importer / forms know about, with how to coerce them
-const NULLABLE_TEXT = ["email", "handle", "phone", "company", "source", "lead_magnet"];
+const NULLABLE_TEXT = ["email", "handle", "phone", "company", "source", "lead_magnet", "lost_reason"];
 const NOT_NULL_TEXT = ["name", "interest", "last_message", "notes"];
-const IMPORT_COLS = [...NULLABLE_TEXT, ...NOT_NULL_TEXT, "venture", "stage", "waiting_on", "next_follow_up_at", "last_contact_at", "estimated_value"];
+const IMPORT_COLS = [...NULLABLE_TEXT, ...NOT_NULL_TEXT, "venture", "stage", "waiting_on", "next_follow_up_at", "last_contact_at", "estimated_value", "nudges"];
 
 /* ---------- dates (always Pacific/Auckland) ---------- */
 export const todayNZ = () => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(new Date()); // YYYY-MM-DD
@@ -49,12 +73,58 @@ function followUpInfo(ymd, today = todayNZ()) {
   return { kind: diff <= 7 ? "soon" : "later", label: fmtYMD(ymd), diff };
 }
 
-// The rule for the attention strip, shared with the Home tile + nav badge.
+// Where a lead sits in the attention strip (shared with the Home tile + badge):
+//   "me"    — your move (waiting on you, or requirements in → proposal to write)
+//   "due"   — waiting on them and a follow-up / nudge is due
+//   "quiet" — waiting on them, every nudge used, still no reply → mark lost?
+//   null    — nothing to do today
 // Closed leads (won/lost) only surface if a follow-up date is due.
-export function needsAttention(l, today = todayNZ()) {
-  const due = l.next_follow_up_at && l.next_follow_up_at <= today;
-  if (due) return true;
-  return l.waiting_on === "me" && !CLOSED.has(l.stage);
+export function leadStatus(l, today = todayNZ()) {
+  const due = !!l.next_follow_up_at && l.next_follow_up_at <= today;
+  if (CLOSED.has(l.stage)) return due ? "due" : null;
+  if (l.waiting_on === "me") return "me";
+  if (!due) return null;
+  const gaps = CADENCE[l.stage];
+  return l.waiting_on === "them" && gaps && (l.nudges || 0) >= gaps.length ? "quiet" : "due";
+}
+export const needsAttention = (l, today) => leadStatus(l, today) !== null;
+
+const nudgeTotal = (l) => (CADENCE[l.stage] || []).length;
+// next follow-up date after you message them, given how many nudges are now sent
+function nextAfterMessage(stage, nudges) {
+  const gaps = CADENCE[stage];
+  if (!gaps) return null;
+  return addDays(todayNZ(), nudges < gaps.length ? gaps[nudges] : QUIET_AFTER);
+}
+
+// the contact-logging actions; each returns a patch + a toast message
+const ACTIONS = {
+  // you answered them (they were waiting on you) — the cadence starts over
+  replied: (l) => ({ patch: { waiting_on: "them", nudges: 0, last_contact_at: new Date().toISOString(), next_follow_up_at: nextAfterMessage(l.stage, 0) }, msg: (d) => `${l.name}: waiting on them${d ? ` · first nudge ${fmtYMD(d)}` : ""}.` }),
+  // you sent a follow-up and they still haven't answered
+  nudged: (l) => { const n = (l.nudges || 0) + 1; return { patch: { waiting_on: "them", nudges: n, last_contact_at: new Date().toISOString(), next_follow_up_at: nextAfterMessage(l.stage, n) }, msg: (d) => `${l.name}: nudge ${n} logged${d ? ` · ${n >= nudgeTotal(l) ? "gone quiet if no reply by" : "next nudge"} ${fmtYMD(d)}` : ""}.` }; },
+  // they wrote back — your move, nudges reset
+  theyReplied: (l) => ({ patch: { waiting_on: "me", nudges: 0, last_contact_at: new Date().toISOString(), next_follow_up_at: null }, msg: () => `${l.name}: your move.` }),
+  keepTrying: (l) => ({ patch: { next_follow_up_at: addDays(todayNZ(), QUIET_AFTER) }, msg: (d) => `${l.name}: checking again ${fmtYMD(d)}.` }),
+};
+
+// side effects of moving a lead to a stage (drag, drawer, quick buttons)
+function stagePatch(l, stage, lostReason) {
+  const p = { stage };
+  if (l.stage === "lost" && stage !== "lost") p.lost_reason = null;
+  if (stage === "requirements_gathered") Object.assign(p, { waiting_on: "me", nudges: 0, next_follow_up_at: addDays(todayNZ(), PROPOSAL_DUE) });
+  else if (stage === "proposal_sent") Object.assign(p, { waiting_on: "them", nudges: 0, last_contact_at: new Date().toISOString(), next_follow_up_at: nextAfterMessage("proposal_sent", 0) });
+  else if (stage === "won") Object.assign(p, { waiting_on: "none", next_follow_up_at: null });
+  else if (stage === "lost") Object.assign(p, { waiting_on: "none", next_follow_up_at: null, lost_reason: lostReason });
+  else if (l.waiting_on === "them" && CADENCE[stage] && (l.nudges || 0) >= CADENCE[stage].length) p.nudges = CADENCE[stage].length - 1;
+  return p;
+}
+function stageMsg(l, p) {
+  const s = STAGE_LABEL[p.stage];
+  if (p.stage === "requirements_gathered") return `${l.name} → ${s}. Proposal due ${fmtYMD(p.next_follow_up_at)}.`;
+  if (p.stage === "proposal_sent") return `${l.name} → ${s}. First nudge ${fmtYMD(p.next_follow_up_at)}.`;
+  if (p.stage === "lost") return `${l.name} → Lost (${LOST_LABEL[p.lost_reason] || "no reason"}).`;
+  return `${l.name} → ${s}`;
 }
 
 /* ---------- helpers ---------- */
@@ -80,6 +150,7 @@ function clean(patch) {
     else if (NOT_NULL_TEXT.includes(k)) v = v ?? "";
     else if (k === "venture") v = (v || "gambito").toLowerCase();
     else if (k === "estimated_value") v = v === "" || v == null ? null : Number(String(v).replace(/[^0-9.-]/g, "")) || null;
+    else if (k === "nudges") v = Math.max(0, parseInt(v, 10) || 0);
     else if (k === "next_follow_up_at") v = v || null;
     else if (k === "last_contact_at") v = v ? (/^\d{4}-\d{2}-\d{2}$/.test(v) ? ymdToStamp(v) : v) : null;
     out[k] = v;
@@ -188,43 +259,81 @@ function updateBadge() {
   if (b) { b.textContent = n; b.hidden = !n; }
 }
 
+const ATTN_GROUPS = [
+  ["me", "Your move", "Waiting on you, or a proposal to write."],
+  ["due", "Follow-ups due", "Waiting on them and a nudge is due today or earlier."],
+  ["quiet", "Gone quiet", "Every nudge used and no reply. Mark them lost, or keep trying for another week."],
+];
+
+function attnChips(l, status, fu) {
+  const c = [];
+  if (status === "me") {
+    if (l.stage === "requirements_gathered") c.push(`<span class="attn-chip is-${fu && fu.diff < 0 ? "overdue" : "me"}">${fu && fu.diff < 0 ? `Proposal ${esc(fu.label.toLowerCase())}` : `Proposal due ${fu ? esc(fu.diff === 0 ? "today" : fu.label) : ""}`}</span>`);
+    else c.push(`<span class="attn-chip is-me">Your move</span>`);
+  } else if (status === "due") {
+    c.push(`<span class="attn-chip is-${fu.kind}">${fu.kind === "overdue" ? esc(fu.label) : "Due today"}</span>`);
+    const total = nudgeTotal(l);
+    if (total && !CLOSED.has(l.stage)) c.push(`<span class="attn-chip">Nudge ${Math.min((l.nudges || 0) + 1, total)} of ${total}</span>`);
+  } else if (status === "quiet") {
+    c.push(`<span class="attn-chip is-quiet">No reply after ${l.nudges} nudge${l.nudges === 1 ? "" : "s"}</span>`);
+  }
+  return c.join("");
+}
+
+function attnActions(l, status) {
+  const b = (q, label, title = "") => `<button class="btn btn-ghost btn-small" data-quick="${q}" data-id="${l.id}"${title ? ` title="${esc(title)}"` : ""}>${label}</button>`;
+  if (status === "me") return l.stage === "requirements_gathered"
+    ? b("proposalSent", "Proposal sent", "Move to Proposal sent and start its follow-ups")
+    : b("replied", "I replied", "Waiting on them; first nudge scheduled");
+  if (status === "due") return CADENCE[l.stage] && !CLOSED.has(l.stage)
+    ? b("nudged", "Sent nudge", "Log a follow-up you just sent") + b("theyReplied", "They replied", "Your move; nudges reset")
+    : b("snooze3", "+3 days");
+  if (status === "quiet") return b("markLost", "Mark lost", "Lost: no response") + b("keepTrying", "+1 week", "Keep trying for another week");
+  return "";
+}
+
 function renderAttention() {
   const today = todayNZ();
-  const items = leads.filter((l) => needsAttention(l, today)).map((l) => {
-    const fu = followUpInfo(l.next_follow_up_at, today);
-    const rank = fu?.kind === "overdue" ? 0 : fu?.kind === "today" ? 1 : 2;
-    return { l, fu, rank };
-  }).sort((a, b) => a.rank - b.rank
-    || (a.l.next_follow_up_at || "9").localeCompare(b.l.next_follow_up_at || "9")
-    || (a.l.last_contact_at || a.l.created_at).localeCompare(b.l.last_contact_at || b.l.created_at));
+  const groups = { me: [], due: [], quiet: [] };
+  leads.forEach((l) => { const s = leadStatus(l, today); if (s) groups[s].push(l); });
+  const byDate = (a, b) => (a.next_follow_up_at || "9").localeCompare(b.next_follow_up_at || "9")
+    || (a.last_contact_at || a.created_at).localeCompare(b.last_contact_at || b.created_at);
+  Object.values(groups).forEach((g) => g.sort(byDate));
 
-  const box = el("#leads-attention");
-  const overdue = items.filter((i) => i.rank === 0).length;
-  el("#leads-attention-count").textContent = items.length
-    ? `${items.length}${overdue ? ` · ${overdue} overdue` : ""}`
+  const total = groups.me.length + groups.due.length + groups.quiet.length;
+  const overdue = groups.due.filter((l) => l.next_follow_up_at < today).length;
+  el("#leads-attention-count").textContent = total
+    ? [groups.me.length && `${groups.me.length} your move`, groups.due.length && `${groups.due.length} due`, groups.quiet.length && `${groups.quiet.length} gone quiet`].filter(Boolean).join(" · ")
     : "";
-  box.classList.toggle("has-overdue", overdue > 0);
+  el("#leads-attention").classList.toggle("has-overdue", overdue > 0 || groups.me.length > 0);
   const list = el("#leads-attention-list");
-  if (!items.length) {
-    list.innerHTML = `<div class="attn-clear"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg><span>${leads.length ? "All clear — nothing is waiting on you and no follow-ups are due." : "Nothing yet. New leads land here when it's your move."}</span></div>`;
+  if (!total) {
+    list.innerHTML = `<div class="attn-clear"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg><span>${leads.length ? "All clear: nothing is waiting on you and no follow-ups are due." : "Nothing yet. New leads land here when it's your move."}</span></div>`;
     return;
   }
-  list.innerHTML = items.map(({ l, fu }) => {
-    const reasons = [];
-    if (fu && fu.diff <= 0) reasons.push(`<span class="attn-chip is-${fu.kind}">${fu.kind === "overdue" ? esc(fu.label) : "Follow up today"}</span>`);
-    if (l.waiting_on === "me") reasons.push(`<span class="attn-chip is-me">Your move</span>`);
-    return `<article class="attn-item${fu?.kind === "overdue" ? " is-overdue" : ""}" data-id="${l.id}">
-      <button class="attn-open" data-open="${l.id}" aria-label="Open ${esc(l.name || "lead")}">
-        <span class="attn-reasons">${reasons.join("")}</span>
-        <span class="attn-name">${esc(l.name || "Unnamed")}</span>
-        <span class="attn-sub">${esc(contactLine(l))}${contactLine(l) ? " · " : ""}${esc(STAGE_LABEL[l.stage] || l.stage)}</span>
-        ${l.interest ? `<span class="attn-interest">${esc(l.interest)}</span>` : ""}
-      </button>
-      <div class="attn-actions">
-        ${l.waiting_on === "me" ? `<button class="btn btn-ghost btn-small" data-quick="replied" data-id="${l.id}" title="Waiting on them, last contact today">I replied</button>` : ""}
-        <button class="btn btn-ghost btn-small" data-quick="snooze3" data-id="${l.id}" title="Set next follow-up to 3 days from today">+3 days</button>
-      </div>
-    </article>`;
+  const openState = list._open || (list._open = {});
+  list.innerHTML = ATTN_GROUPS.filter(([k]) => groups[k].length).map(([k, label, hint]) => {
+    const items = groups[k];
+    const bulk = k === "due" && items.some((l) => CADENCE[l.stage] && !CLOSED.has(l.stage))
+      ? `<button class="attn-bulk" data-bulk="nudged" title="Log a nudge for every lead in this group">Log all as nudged</button>`
+      : k === "quiet" ? `<button class="attn-bulk is-danger" data-bulk="markLost" title="Mark every lead in this group lost (no response)">Mark all lost</button>` : "";
+    // big groups start collapsed so the strip stays scannable; remember toggles
+    const open = openState[k] ?? (k !== "quiet" && items.length <= 12);
+    return `<details class="attn-group" data-group="${k}"${open ? " open" : ""}>
+      <summary class="attn-group-head"><span class="attn-group-t">${label}</span><span class="attn-group-n">${items.length}</span><span class="attn-group-hint">${hint}</span>${bulk}</summary>
+      <div class="attn-row">${items.map((l) => {
+        const fu = followUpInfo(l.next_follow_up_at, today);
+        return `<article class="attn-item${k === "due" && fu?.kind === "overdue" ? " is-overdue" : ""}${k === "quiet" ? " is-quiet" : ""}" data-id="${l.id}">
+          <button class="attn-open" data-open="${l.id}" aria-label="Open ${esc(l.name || "lead")}">
+            <span class="attn-reasons">${attnChips(l, k, fu)}</span>
+            <span class="attn-name">${esc(l.name || "Unnamed")}</span>
+            <span class="attn-sub">${esc(contactLine(l))}${contactLine(l) ? " · " : ""}${esc(STAGE_LABEL[l.stage] || l.stage)}</span>
+            ${l.interest ? `<span class="attn-interest">${esc(l.interest)}</span>` : ""}
+          </button>
+          <div class="attn-actions">${attnActions(l, k)}</div>
+        </article>`;
+      }).join("")}</div>
+    </details>`;
   }).join("");
 }
 
@@ -249,6 +358,14 @@ function renderFilterOptions() {
   if (dl) dl.innerHTML = [...new Set([...SOURCE_SUGGEST, ...sources])].map((s) => `<option value="${esc(s)}"></option>`).join("");
 }
 
+function cardStatusChip(l, today) {
+  const st = leadStatus(l, today);
+  if (l.stage === "lost") return l.lost_reason ? `<span class="lead-tag">${esc(LOST_LABEL[l.lost_reason] || l.lost_reason)}</span>` : "";
+  if (st === "quiet") return `<span class="lead-tag is-quiet">Gone quiet</span>`;
+  if (l.waiting_on === "them" && l.nudges > 0 && nudgeTotal(l)) return `<span class="lead-tag" title="Nudges sent since their last reply">Nudge ${l.nudges}/${nudgeTotal(l)}</span>`;
+  return "";
+}
+
 function cardHtml(l, today) {
   const fu = followUpInfo(l.next_follow_up_at, today);
   return `<article class="lead-card${needsAttention(l, today) ? " is-attn" : ""}${fu?.kind === "overdue" ? " is-overdue" : ""}" draggable="true" data-id="${l.id}" tabindex="0" aria-label="${esc(l.name || "Lead")}, ${esc(STAGE_LABEL[l.stage])}">
@@ -261,7 +378,8 @@ function cardHtml(l, today) {
     <div class="lead-card-foot">
       ${sourceBadge(l.source)}
       ${l.venture && l.venture !== "gambito" ? `<span class="lead-venture">${esc(l.venture)}</span>` : ""}
-      ${fu ? `<span class="lead-fu is-${fu.kind}" title="Next follow-up ${esc(fmtYMD(l.next_follow_up_at, { day: "numeric", month: "long", year: "numeric" }))}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="16" rx="2"/><path d="M3 9h18M8 3v3M16 3v3"/></svg>${esc(fu.label)}</span>` : ""}
+      ${cardStatusChip(l, today)}
+      ${fu && !CLOSED.has(l.stage) ? `<span class="lead-fu is-${fu.kind}" title="Next follow-up ${esc(fmtYMD(l.next_follow_up_at, { day: "numeric", month: "long", year: "numeric" }))}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="16" rx="2"/><path d="M3 9h18M8 3v3M16 3v3"/></svg>${esc(fu.label)}</span>` : ""}
     </div>
   </article>`;
 }
@@ -339,31 +457,59 @@ function field(name, label, value, { type = "text", full = false, placeholder = 
   return `<div class="field${full ? " field-full" : ""}"><label for="${id}">${label}</label>${control}</div>`;
 }
 
-function drawerBody(l, isNew) {
-  const ventureOpts = [...new Set([...VENTURES, l.venture || "gambito"])].map((v) => [v, v]);
-  return `
-    ${isNew ? "" : `
-    <div class="ld-quick">
+function cadenceLine(l) {
+  const total = nudgeTotal(l);
+  const st = leadStatus(l);
+  if (l.stage === "lost") return `Lost${l.lost_reason ? `: ${esc(LOST_LABEL[l.lost_reason] || l.lost_reason)}` : ""}.`;
+  if (l.stage === "won") return "Won.";
+  if (l.stage === "requirements_gathered") return `Requirements in. Write the proposal${l.next_follow_up_at ? ` by <b>${esc(fmtYMD(l.next_follow_up_at))}</b>` : ""}.`;
+  if (l.waiting_on === "me") return "Your move. Log your reply when you send it to start the follow-up clock.";
+  if (l.waiting_on !== "them" || !total) return "No follow-up cadence for this stage.";
+  if (st === "quiet") return `No reply after ${l.nudges} nudge${l.nudges === 1 ? "" : "s"}. <b>Gone quiet</b>: mark lost, or keep trying.`;
+  const next = l.next_follow_up_at ? ` · next ${(l.nudges || 0) >= total ? "check" : "nudge"} <b>${esc(fmtYMD(l.next_follow_up_at))}</b>` : "";
+  return `Waiting on them · ${l.nudges || 0} of ${total} nudges sent${next}.`;
+}
+
+function quickHtml(l) {
+  return `<div class="ld-quick">
       <div class="ld-quick-group">
         <span class="ld-quick-label">Stage</span>
         <div class="seg" role="group" aria-label="Stage">${STAGES.map(([k, t]) => `<button class="seg-btn" data-set-stage="${k}" aria-pressed="${l.stage === k}">${t}</button>`).join("")}</div>
+      </div>
+      <div class="ld-quick-group">
+        <span class="ld-quick-label">Log contact</span>
+        <p class="ld-cadence">${cadenceLine(l)}</p>
+        <div class="ld-chips">
+          <button class="chip-btn" data-act="replied" title="You answered them: waiting on them, nudges reset">I replied</button>
+          <button class="chip-btn" data-act="nudged" title="You followed up and they haven't answered yet">Sent a nudge</button>
+          <button class="chip-btn" data-act="theyReplied" title="They wrote back: your move">They replied</button>
+        </div>
       </div>
       <div class="ld-quick-group">
         <span class="ld-quick-label">Waiting on</span>
         <div class="seg" role="group" aria-label="Waiting on">${WAITING.map(([k, t]) => `<button class="seg-btn" data-set-waiting="${k}" aria-pressed="${l.waiting_on === k}">${t}</button>`).join("")}</div>
       </div>
       <div class="ld-quick-group">
-        <span class="ld-quick-label">Next follow-up <b class="ld-fu-now">${l.next_follow_up_at ? esc(fmtYMD(l.next_follow_up_at, { weekday: "short", day: "numeric", month: "short" })) : "not set"}</b></span>
+        <span class="ld-quick-label">Next follow-up <b class="ld-fu-now">${l.next_follow_up_at ? esc(fmtYMD(l.next_follow_up_at)) : "not set"}</b></span>
         <div class="ld-chips">
-          <button class="chip-btn" data-fu="0">Today</button>
-          <button class="chip-btn" data-fu="3">+3 days</button>
-          <button class="chip-btn" data-fu="7">+1 week</button>
-          <button class="chip-btn" data-fu="14">+2 weeks</button>
+          <button class="chip-btn chip-btn--quiet" data-fu="0">Today</button>
+          <button class="chip-btn chip-btn--quiet" data-fu="3">+3 days</button>
+          <button class="chip-btn chip-btn--quiet" data-fu="7">+1 week</button>
+          <button class="chip-btn chip-btn--quiet" data-fu="14">+2 weeks</button>
           ${l.next_follow_up_at ? `<button class="chip-btn chip-btn--quiet" data-fu="clear">Clear</button>` : ""}
-          <button class="chip-btn chip-btn--quiet" data-contacted title="Set last contact to now">Contacted today</button>
         </div>
       </div>
-    </div>`}
+      ${l.stage === "lost" ? `<div class="ld-quick-group">
+        <span class="ld-quick-label">Lost reason</span>
+        <div class="seg" role="group" aria-label="Lost reason">${LOST_REASONS.map(([k, t]) => `<button class="seg-btn" data-set-reason="${k}" aria-pressed="${l.lost_reason === k}">${t}</button>`).join("")}</div>
+      </div>` : ""}
+    </div>`;
+}
+
+function drawerBody(l, isNew) {
+  const ventureOpts = [...new Set([...VENTURES, l.venture || "gambito"])].map((v) => [v, v]);
+  return `
+    ${isNew ? "" : quickHtml(l)}
     <div class="edit-card-grid ld-grid">
       ${field("name", "Name *", l.name, { placeholder: "Who is it?" })}
       ${field("handle", "Handle", l.handle ? "@" + l.handle : "", { placeholder: "@instagram" })}
@@ -426,17 +572,18 @@ function refreshDrawerHead() {
   if (!l) { closeDrawer(); return; }
   el("#ld-title").textContent = l.name || "Unnamed";
   el("#ld-sub").innerHTML = `${sourceBadge(l.source)}<span class="lead-stage" data-stage="${l.stage}">${esc(STAGE_LABEL[l.stage])}</span>`;
-  document.querySelectorAll("#ld-body [data-set-stage]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.setStage === l.stage)));
-  document.querySelectorAll("#ld-body [data-set-waiting]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.setWaiting === l.waiting_on)));
-  const now = el("#ld-body .ld-fu-now");
-  if (now) now.textContent = l.next_follow_up_at ? fmtYMD(l.next_follow_up_at) : "not set";
+  const quick = el("#ld-body .ld-quick");
+  if (quick) {
+    // rebuild the button block (no text inputs in it), keeping keyboard focus
+    const f = document.activeElement?.closest?.(".ld-quick [data-set-stage],.ld-quick [data-set-waiting],.ld-quick [data-act],.ld-quick [data-fu],.ld-quick [data-set-reason]");
+    const sel = f ? ["setStage", "setWaiting", "act", "fu", "setReason"].map((k) => f.dataset[k] != null && `[data-${k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())}="${f.dataset[k]}"]`).find(Boolean) : null;
+    quick.outerHTML = quickHtml(l);
+    if (sel) el("#ld-body .ld-quick " + sel)?.focus();
+  }
   const fuInput = el("#ld-next_follow_up_at");
   if (fuInput && document.activeElement !== fuInput) fuInput.value = l.next_follow_up_at || "";
   const lcInput = el("#ld-last_contact_at");
   if (lcInput && document.activeElement !== lcInput) lcInput.value = nzYMD(l.last_contact_at);
-  const clear = el('#ld-body [data-fu="clear"]');
-  if (!l.next_follow_up_at && clear) clear.remove();
-  else if (l.next_follow_up_at && !clear) el('#ld-body [data-fu="14"]')?.insertAdjacentHTML("afterend", `<button class="chip-btn chip-btn--quiet" data-fu="clear">Clear</button>`);
 }
 
 function flashSaved() {
@@ -558,8 +705,77 @@ async function importCSV(file) {
   else toast(`Import done: ${added} added, ${updated} updated.`, "success");
 }
 
+/* ---------- actions ---------- */
+function runAction(l, key, { quiet = false } = {}) {
+  const { patch, msg } = ACTIONS[key](l);
+  return patchLead(l.id, patch, { msg: quiet ? null : msg(patch.next_follow_up_at) });
+}
+
+async function changeStage(l, stage) {
+  if (!l || l.stage === stage) return false;
+  let reason = null;
+  if (stage === "lost") { reason = await askLostReason(l); if (!reason) return false; }
+  const p = stagePatch(l, stage, reason);
+  return patchLead(l.id, p, { msg: stageMsg(l, p) });
+}
+
+// apply one action/stage change to many leads at once (strip bulk buttons)
+async function bulk(kind, ids) {
+  const list = ids.map((id) => leads.find((l) => l.id === id)).filter(Boolean);
+  if (!list.length) return;
+  const what = kind === "nudged" ? `Log a nudge for ${list.length} lead${list.length === 1 ? "" : "s"}?\n\nOnly do this once you've actually sent them.`
+    : `Mark ${list.length} lead${list.length === 1 ? "" : "s"} as lost (no response)?`;
+  if (!confirm(what)) return;
+  const patches = list.map((l) => [l, clean(kind === "markLost" ? stagePatch(l, "lost", "no_response") : ACTIONS[kind](l).patch)]);
+  const before = patches.map(([l]) => ({ ...l }));
+  patches.forEach(([l, p]) => Object.assign(l, p));
+  render();
+  const results = await Promise.all(patches.map(([l, p]) => supabase.from("leads").update(p).eq("id", l.id)));
+  const failed = results.filter((r) => r.error).length;
+  if (failed) {
+    // roll back only the ones that failed
+    results.forEach((r, i) => { if (r.error) Object.assign(patches[i][0], before[i]); });
+    render();
+    toast(`${failed} of ${list.length} couldn't be saved: ${results.find((r) => r.error).error.message}`, "error");
+  } else toast(kind === "nudged" ? `Logged a nudge for ${list.length} lead${list.length === 1 ? "" : "s"}.` : `Marked ${list.length} lost.`, "success");
+}
+
+// small modal: pick why a lead was lost. Resolves to a reason key, or null.
+function askLostReason(l) {
+  return new Promise((resolve) => {
+    const wrap = document.createElement("div");
+    wrap.className = "lr-overlay";
+    wrap.innerHTML = `<div class="lr-card" role="dialog" aria-modal="true" aria-labelledby="lr-t">
+      <h3 id="lr-t">Why was ${esc(l.name || "this lead")} lost?</h3>
+      <div class="lr-opts">${LOST_REASONS.map(([k, t]) => `<button class="chip-btn" data-r="${k}">${t}</button>`).join("")}</div>
+      <button class="lr-cancel" data-r="">Cancel</button>
+    </div>`;
+    const done = (r) => { document.removeEventListener("keydown", onKey, true); wrap.remove(); resolve(r || null); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(null); } };
+    wrap.addEventListener("click", (e) => { const b = e.target.closest("[data-r]"); if (b) done(b.dataset.r); else if (e.target === wrap) done(null); });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(wrap);
+    wrap.querySelector("[data-r]")?.focus();
+  });
+}
+
+function rulesHtml() {
+  const row = (stage) => {
+    const g = CADENCE[stage];
+    let at = 0;
+    const steps = g.map((d, i) => { at += d; return `nudge ${i + 1} on day ${at}`; });
+    return `<tr><td>${STAGE_LABEL[stage]}</td><td>${steps.join(", ")}</td><td>day ${at + QUIET_AFTER}</td></tr>`;
+  };
+  return `<p>The clock starts when you log <b>I replied</b> (or move a lead to Proposal sent). Each <b>Sent a nudge</b> schedules the next one. If they reply, log <b>They replied</b>: it's your move and the count resets.</p>
+    <table class="rules-t"><thead><tr><th>Stage</th><th>Nudges (days after your reply)</th><th>Gone quiet</th></tr></thead>
+    <tbody>${Object.keys(CADENCE).map(row).join("")}
+    <tr><td>Requirements gathered</td><td colspan="2">Your move: proposal due within ${PROPOSAL_DUE} days</td></tr></tbody></table>
+    <p><b>Gone quiet</b> leads are never marked lost automatically. They wait in their own group for you to mark them lost, or keep trying for another week. A lead is also lost straight away when they say no; you pick the reason. All dates are NZ time.</p>`;
+}
+
 /* ---------- events ---------- */
 function wire() {
+  el("#leads-rules-body").innerHTML = rulesHtml();
   const panel = el('.admin-panel[data-panel="leads"]');
 
   // view toggle
@@ -578,12 +794,24 @@ function wire() {
       render();
       return;
     }
+    const bulkBtn = e.target.closest("[data-bulk]");
+    if (bulkBtn) {
+      e.preventDefault(); // it sits inside <summary>: don't toggle the group
+      const g = bulkBtn.closest(".attn-group");
+      const ids = [...g.querySelectorAll(".attn-item")].map((n) => n.dataset.id)
+        .filter((id) => { const l = leads.find((x) => x.id === id); return bulkBtn.dataset.bulk !== "nudged" || (CADENCE[l.stage] && !CLOSED.has(l.stage)); });
+      bulk(bulkBtn.dataset.bulk, ids);
+      return;
+    }
     const quick = e.target.closest("[data-quick]");
     if (quick) {
       const id = quick.dataset.id;
       const l = leads.find((x) => x.id === id);
-      if (quick.dataset.quick === "replied") patchLead(id, { waiting_on: "them", last_contact_at: new Date().toISOString() }, { msg: `${l?.name || "Lead"}: waiting on them.` });
-      if (quick.dataset.quick === "snooze3") { const d = addDays(todayNZ(), 3); patchLead(id, { next_follow_up_at: d }, { msg: `Follow up with ${l?.name || "lead"} on ${fmtYMD(d)}.` }); }
+      const q = quick.dataset.quick;
+      if (ACTIONS[q]) runAction(l, q);
+      if (q === "proposalSent") changeStage(l, "proposal_sent");
+      if (q === "markLost") { const p = stagePatch(l, "lost", "no_response"); patchLead(id, p, { msg: stageMsg(l, p) }); }
+      if (q === "snooze3") { const d = addDays(todayNZ(), 3); patchLead(id, { next_follow_up_at: d }, { msg: `Follow up with ${l?.name || "lead"} on ${fmtYMD(d)}.` }); }
       return;
     }
     const open = e.target.closest("[data-open]");
@@ -654,7 +882,7 @@ function wire() {
     e.preventDefault();
     const stage = zone.dataset.drop;
     const l = leads.find((x) => x.id === dragId);
-    if (l && l.stage !== stage) patchLead(l.id, { stage }, { msg: `${l.name || "Lead"} → ${STAGE_LABEL[stage]}` });
+    changeStage(l, stage);
   });
 
   // drawer
@@ -666,7 +894,11 @@ function wire() {
     if (!id || id === "new") return;
     const l = leads.find((x) => x.id === id);
     const st = e.target.closest("[data-set-stage]");
-    if (st) { if (l.stage !== st.dataset.setStage) patchLead(id, { stage: st.dataset.setStage }).then((ok) => ok && flashSaved()); return; }
+    if (st) { changeStage(l, st.dataset.setStage).then((ok) => ok && flashSaved()); return; }
+    const act = e.target.closest("[data-act]");
+    if (act) { runAction(l, act.dataset.act).then((ok) => ok && flashSaved()); return; }
+    const rs = e.target.closest("[data-set-reason]");
+    if (rs) { if (l.lost_reason !== rs.dataset.setReason) patchLead(id, { lost_reason: rs.dataset.setReason }).then((ok) => ok && flashSaved()); return; }
     const wt = e.target.closest("[data-set-waiting]");
     if (wt) { if (l.waiting_on !== wt.dataset.setWaiting) patchLead(id, { waiting_on: wt.dataset.setWaiting }).then((ok) => ok && flashSaved()); return; }
     const fu = e.target.closest("[data-fu]");
@@ -675,7 +907,6 @@ function wire() {
       patchLead(id, { next_follow_up_at: v }).then((ok) => ok && flashSaved());
       return;
     }
-    if (e.target.closest("[data-contacted]")) { patchLead(id, { last_contact_at: new Date().toISOString() }).then((ok) => ok && flashSaved()); return; }
     if (e.target.closest("#ld-delete")) {
       if (!confirm(`Delete ${l?.name || "this lead"}? This can't be undone.`)) return;
       supabase.from("leads").delete().eq("id", id).then(({ error }) => {
@@ -708,8 +939,14 @@ function wire() {
     if (e.key === "Enter" && drawerId === "new" && e.target.matches("input")) { e.preventDefault(); createLead(); }
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && drawerId && !document.querySelector("#cmdk-overlay")) closeDrawer();
+    if (e.key === "Escape" && drawerId && !document.querySelector("#cmdk-overlay, .lr-overlay")) closeDrawer();
   });
+
+  // remember which attention groups are open across re-renders
+  el("#leads-attention-list").addEventListener("toggle", (e) => {
+    const g = e.target.closest?.(".attn-group");
+    if (g) (el("#leads-attention-list")._open ||= {})[g.dataset.group] = g.open;
+  }, true);
 
   // pick up changes made elsewhere (e.g. Claude editing the table)
   const refetchIfVisible = () => {
